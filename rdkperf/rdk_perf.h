@@ -64,6 +64,7 @@ public:
     RDKPerfEmpty(const char* szName);
     ~RDKPerfEmpty();
 
+    void SetThreshold(uint32_t nThresholdInUS);
     void SetThreshhold(uint32_t nThresholdInUS);
 
 private:
@@ -77,6 +78,7 @@ public:
     RDKPerfInProc(const char* szName);
     ~RDKPerfInProc();
 
+    void SetThreshold(uint32_t nThresholdInUS);
     void SetThreshhold(uint32_t nThresholdInUS);
 
 private:
@@ -90,6 +92,7 @@ public:
     RDKPerfRemote(const char* szName);
     ~RDKPerfRemote();
 
+    void SetThreshold(uint32_t nThresholdInUS);
     void SetThreshhold(uint32_t nThresholdInUS);
 
 private:
@@ -125,6 +128,7 @@ typedef void* RDKPerfHandle;
 RDKPerfHandle RDKPerfStart(const char* szName);
 void RDKPerfStop(RDKPerfHandle hPerf);
 void RDKPerfSetThreshold(RDKPerfHandle hPerf, uint32_t nThresholdInUS);
+uint64_t RDKPerf_TimeStampUS(void);
 
 #ifdef __cplusplus
 } // extern "C"

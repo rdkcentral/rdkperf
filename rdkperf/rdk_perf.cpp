@@ -215,8 +215,15 @@ RDKPerfEmpty::RDKPerfEmpty(const char* szName, uint32_t nThresholdInUS)
     printf("RDKPerfEmpty(t) --> %s\n", szName);fflush(stdout);
     return;
 }
+
+void RDKPerfEmpty::SetThreshold(uint32_t nThresholdInUS)
+{
+    (void)nThresholdInUS;
+}
+
 void RDKPerfEmpty::SetThreshhold(uint32_t nThresholdInUS)
 {
+    SetThreshold(nThresholdInUS);	
 }
 RDKPerfEmpty::~RDKPerfEmpty()
 {
@@ -236,9 +243,14 @@ RDKPerfInProc::RDKPerfInProc(const char* szName, uint32_t nThresholdInUS)
     return;
 }
 
+void RDKPerfInProc::SetThreshold(uint32_t nThresholdInUS)
+{
+    m_record.SetThreshold((int32_t)nThresholdInUS);
+}
+
 void RDKPerfInProc::SetThreshhold(uint32_t nThresholdInUS)
 {
-    m_record.SetThreshold((int32_t)nThresholdInUS); 
+    SetThreshold(nThresholdInUS);
 }
 
 RDKPerfInProc::~RDKPerfInProc()
@@ -294,6 +306,11 @@ void RDKPerfRemote::SetThreshhold(uint32_t nThresholdInUS)
         s_pQueue->SendMessage(eThreshold, m_szName, 0, m_nThresholdInUS);
     }
 #endif // PERF_REMOTE    
+}
+
+void RDKPerfRemote::SetThreshold(uint32_t nThresholdInUS)	
+{
+    SetThreshold(nThresholdInUS);
 }
 
 RDKPerfRemote::~RDKPerfRemote()
@@ -433,8 +450,17 @@ void RDKPerfSetThreshold(RDKPerfHandle hPerf, uint32_t nThresholdInUS)
 
     perf->SetThreshhold(nThresholdInUS);
 
+    if (perf != NULL)
+    {
+        perf->SetThreshhold(nThresholdInUS);
+    }
+
     return;
 }
 
+uint64_t RDKPerf_TimeStampUS(void)
+{
+    return PerfRecord::TimeStamp();
+}
 
 } // extern "C" 
