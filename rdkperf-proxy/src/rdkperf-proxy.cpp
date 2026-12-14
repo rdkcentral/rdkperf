@@ -1,5 +1,8 @@
+#include <atomic>
 #include <dlfcn.h>
+#include <mutex>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,6 +11,7 @@
 #include <unistd.h>
 
 #include "../rdkperf-proxy.h"
+#include "rdk_perf_logging.h"
 
 namespace
 {
@@ -21,6 +25,7 @@ using StartFn = RDKPerfHandle (*)(const char*);
 using StopFn = void (*)(RDKPerfHandle);
 using SetThresholdFn = void (*)(RDKPerfHandle, uint32_t);
 using TimestampFn = uint64_t (*)();
+using LoggingFn = void (*)(eLogLevel, const char*, int, const char*, ...);
 
 ReportProcessFn g_reportProcessFn = nullptr;
 ReportThreadFn g_reportThreadFn = nullptr;
@@ -30,6 +35,28 @@ StartFn g_startFn = nullptr;
 StopFn g_stopFn = nullptr;
 SetThresholdFn g_setThresholdFn = nullptr;
 TimestampFn g_timestampUsFn = nullptr;
+LoggingFn g_loggingFn = nullptr;
+
+extern "C" void RDKPerfLogging(eLogLevel level, const char* function, int line, const char* format, ...)
+{
+    char message[LOG_MESSAGE_SIZE];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+
+    if (g_loggingFn != nullptr)
+    {
+        g_loggingFn(level, function, line, "%s", message);
+        return;
+    }
+
+    char prefixed[LOG_MESSAGE_SIZE];
+    snprintf(prefixed, sizeof(prefixed), "[rdkperf-proxy] : %s(%d) : %s", function ? function : "", line, message);
+    FILE* output = level == eError ? stderr : stdout;
+    fputs(prefixed, output);
+    fflush(output);
+}
 
 bool isTraceEnabled()
 {
@@ -44,17 +71,13 @@ void logProxyTrace(const char* action, const char* detail)
         return;
     }
 
-    fprintf(stderr, "[rdkperf-proxy] %s: %s\n", action, detail);
+    LOG(eTrace, "[rdkperf-proxy] %s: %s\n", action, detail);
 }
 
-void loadRealLibrary()
-{
-    if (g_realLibHandle != nullptr)
-    {
-        logProxyTrace("load", "librdkperf.so already loaded");
-        return;
-    }
+std::atomic<bool> g_proxyEnabled{false};
 
+void initializeRealLibrary()
+{
     logProxyTrace("load", "attempting dlopen(librdkperf.so)");
     g_realLibHandle = dlopen("librdkperf.so", RTLD_LAZY | RTLD_LOCAL);
     if (g_realLibHandle == nullptr)
@@ -62,68 +85,90 @@ void loadRealLibrary()
         const char* error = dlerror();
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] load: failed to dlopen librdkperf.so: %s\n", error ? error : "unknown error");
+            LOG(eError, "[rdkperf-proxy] load: failed to dlopen librdkperf.so: %s\n", error ? error : "unknown error");
         }
+        g_loggingFn = nullptr;
+        g_proxyEnabled.store(false, std::memory_order_release);
         return;
     }
 
     logProxyTrace("load", "dlopen(librdkperf.so) succeeded");
-}
 
-template <typename T>
-T resolveSymbol(const char* symbolName)
-{
-    loadRealLibrary();
+    auto resolve = [&](const char* symbolName) -> void* {
+        if (isTraceEnabled())
+        {
+            LOG(eTrace, "[rdkperf-proxy] resolve: looking up %s\n", symbolName);
+        }
+        dlerror();
+        void* symbol = dlsym(g_realLibHandle, symbolName);
+        const char* error = dlerror();
+        if (error != nullptr)
+        {
+            if (isTraceEnabled())
+            {
+                LOG(eTrace, "[rdkperf-proxy] resolve: failed to resolve %s: %s\n", symbolName, error);
+            }
+            return nullptr;
+        }
 
-    if (g_realLibHandle == nullptr)
+        if (isTraceEnabled())
+        {
+            LOG(eTrace, "[rdkperf-proxy] resolve: resolved %s successfully\n", symbolName);
+        }
+        return symbol;
+    };
+
+    void* logging = resolve("RDKPerfLogging");
+    g_loggingFn = logging != nullptr ? reinterpret_cast<LoggingFn>(logging) : nullptr;
+
+    void* reportProcess = resolve("RDKPerf_ReportProcess");
+    void* reportThread = resolve("RDKPerf_ReportThread");
+    void* closeThread = resolve("RDKPerf_CloseThread");
+    void* closeProcess = resolve("RDKPerf_CloseProcess");
+    void* start = resolve("RDKPerfStart");
+    void* stop = resolve("RDKPerfStop");
+    void* setThreshold = resolve("RDKPerfSetThreshold");
+    void* timestampUs = resolve("RDKPerf_TimeStampUS");
+
+    if (reportProcess == nullptr || reportThread == nullptr || closeThread == nullptr || closeProcess == nullptr ||
+        start == nullptr || stop == nullptr || setThreshold == nullptr || timestampUs == nullptr)
     {
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] resolve: skipping %s because librdkperf.so is unavailable\n", symbolName);
+            LOG(eError, "[rdkperf-proxy] init: one or more symbols were missing; proxy will no-op all calls\n");
         }
-        return nullptr;
+        dlclose(g_realLibHandle);
+        g_realLibHandle = nullptr;
+        g_loggingFn = nullptr;
+        g_reportProcessFn = nullptr;
+        g_reportThreadFn = nullptr;
+        g_closeThreadFn = nullptr;
+        g_closeProcessFn = nullptr;
+        g_startFn = nullptr;
+        g_stopFn = nullptr;
+        g_setThresholdFn = nullptr;
+        g_timestampUsFn = nullptr;
+        g_proxyEnabled.store(false, std::memory_order_release);
+        return;
     }
 
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] resolve: looking up %s\n", symbolName);
-    }
-    dlerror();
-    void* symbol = dlsym(g_realLibHandle, symbolName);
-    const char* error = dlerror();
-    if (error != nullptr)
-    {
-        if (isTraceEnabled())
-        {
-            fprintf(stderr, "[rdkperf-proxy] resolve: failed to resolve %s: %s\n", symbolName, error);
-        }
-        return nullptr;
-    }
+    g_reportProcessFn = reinterpret_cast<ReportProcessFn>(reportProcess);
+    g_reportThreadFn = reinterpret_cast<ReportThreadFn>(reportThread);
+    g_closeThreadFn = reinterpret_cast<CloseThreadFn>(closeThread);
+    g_closeProcessFn = reinterpret_cast<CloseProcessFn>(closeProcess);
+    g_startFn = reinterpret_cast<StartFn>(start);
+    g_stopFn = reinterpret_cast<StopFn>(stop);
+    g_setThresholdFn = reinterpret_cast<SetThresholdFn>(setThreshold);
+    g_timestampUsFn = reinterpret_cast<TimestampFn>(timestampUs);
 
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] resolve: resolved %s successfully\n", symbolName);
-    }
-    return reinterpret_cast<T>(symbol);
+    g_proxyEnabled.store(true, std::memory_order_release);
+    logProxyTrace("load", "real rdkperf library fully resolved and active");
 }
 
 void initResolvedFunctions()
 {
-    if (g_reportProcessFn != nullptr || g_reportThreadFn != nullptr || g_closeThreadFn != nullptr ||
-        g_closeProcessFn != nullptr || g_startFn != nullptr || g_stopFn != nullptr || g_setThresholdFn != nullptr ||
-        g_timestampUsFn != nullptr)
-    {
-        return;
-    }
-
-    g_reportProcessFn = resolveSymbol<ReportProcessFn>("RDKPerf_ReportProcess");
-    g_reportThreadFn = resolveSymbol<ReportThreadFn>("RDKPerf_ReportThread");
-    g_closeThreadFn = resolveSymbol<CloseThreadFn>("RDKPerf_CloseThread");
-    g_closeProcessFn = resolveSymbol<CloseProcessFn>("RDKPerf_CloseProcess");
-    g_startFn = resolveSymbol<StartFn>("RDKPerfStart");
-    g_stopFn = resolveSymbol<StopFn>("RDKPerfStop");
-    g_setThresholdFn = resolveSymbol<SetThresholdFn>("RDKPerfSetThreshold");
-    g_timestampUsFn = resolveSymbol<TimestampFn>("RDKPerf_TimeStampUS");
+    static std::once_flag g_initOnce;
+    std::call_once(g_initOnce, initializeRealLibrary);
 }
 } // namespace
 
@@ -132,168 +177,181 @@ extern "C" {
 void rdkperf_proxy_ReportProcess(pid_t pID)
 {
     initResolvedFunctions();
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] call: RDKPerf_ReportProcess(pid=%d)\n", (int)pID);
-    }
-    if (g_reportProcessFn != nullptr)
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] forwarding: RDKPerf_ReportProcess(pid=%d)\n", (int)pID);
+            LOG(eTrace, "[rdkperf-proxy] no-op: RDKPerf_ReportProcess(pid=%d) because real library is unavailable\n", (int)pID);
         }
-        g_reportProcessFn(pID);
+        return;
     }
-    else if (isTraceEnabled())
+
+    if (isTraceEnabled())
     {
-        fprintf(stderr, "[rdkperf-proxy] no-op: RDKPerf_ReportProcess(pid=%d) because real symbol is unavailable\n", (int)pID);
+        LOG(eTrace, "[rdkperf-proxy] call: RDKPerf_ReportProcess(pid=%d)\n", (int)pID);
     }
+    if (isTraceEnabled())
+    {
+        LOG(eTrace, "[rdkperf-proxy] forwarding: RDKPerf_ReportProcess(pid=%d)\n", (int)pID);
+    }
+    g_reportProcessFn(pID);
 }
 
 void rdkperf_proxy_ReportThread(pthread_t tID)
 {
     initResolvedFunctions();
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] call: RDKPerf_ReportThread(tid=%lu)\n", (unsigned long)tID);
-    }
-    if (g_reportThreadFn != nullptr)
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] forwarding: RDKPerf_ReportThread(tid=%lu)\n", (unsigned long)tID);
+            LOG(eTrace, "[rdkperf-proxy] no-op: RDKPerf_ReportThread(tid=%lu) because real library is unavailable\n", (unsigned long)tID);
         }
-        g_reportThreadFn(tID);
+        return;
     }
-    else if (isTraceEnabled())
+
+    if (isTraceEnabled())
     {
-        fprintf(stderr, "[rdkperf-proxy] no-op: RDKPerf_ReportThread(tid=%lu) because real symbol is unavailable\n", (unsigned long)tID);
+        LOG(eTrace, "[rdkperf-proxy] call: RDKPerf_ReportThread(tid=%lu)\n", (unsigned long)tID);
     }
+    if (isTraceEnabled())
+    {
+        LOG(eTrace, "[rdkperf-proxy] forwarding: RDKPerf_ReportThread(tid=%lu)\n", (unsigned long)tID);
+    }
+    g_reportThreadFn(tID);
 }
 
 void rdkperf_proxy_CloseThread(pthread_t tID)
 {
     initResolvedFunctions();
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] call: RDKPerf_CloseThread(tid=%lu)\n", (unsigned long)tID);
-    }
-    if (g_closeThreadFn != nullptr)
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] forwarding: RDKPerf_CloseThread(tid=%lu)\n", (unsigned long)tID);
+            LOG(eTrace, "[rdkperf-proxy] no-op: RDKPerf_CloseThread(tid=%lu) because real library is unavailable\n", (unsigned long)tID);
         }
-        g_closeThreadFn(tID);
+        return;
     }
-    else if (isTraceEnabled())
+
+    if (isTraceEnabled())
     {
-        fprintf(stderr, "[rdkperf-proxy] no-op: RDKPerf_CloseThread(tid=%lu) because real symbol is unavailable\n", (unsigned long)tID);
+        LOG(eTrace, "[rdkperf-proxy] call: RDKPerf_CloseThread(tid=%lu)\n", (unsigned long)tID);
     }
+    if (isTraceEnabled())
+    {
+        LOG(eTrace, "[rdkperf-proxy] forwarding: RDKPerf_CloseThread(tid=%lu)\n", (unsigned long)tID);
+    }
+    g_closeThreadFn(tID);
 }
 
 void rdkperf_proxy_CloseProcess(pid_t pID)
 {
     initResolvedFunctions();
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] call: RDKPerf_CloseProcess(pid=%d)\n", (int)pID);
-    }
-    if (g_closeProcessFn != nullptr)
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] forwarding: RDKPerf_CloseProcess(pid=%d)\n", (int)pID);
+            LOG(eTrace, "[rdkperf-proxy] no-op: RDKPerf_CloseProcess(pid=%d) because real library is unavailable\n", (int)pID);
         }
-        g_closeProcessFn(pID);
+        return;
     }
-    else if (isTraceEnabled())
+
+    if (isTraceEnabled())
     {
-        fprintf(stderr, "[rdkperf-proxy] no-op: RDKPerf_CloseProcess(pid=%d) because real symbol is unavailable\n", (int)pID);
+        LOG(eTrace, "[rdkperf-proxy] call: RDKPerf_CloseProcess(pid=%d)\n", (int)pID);
     }
+    if (isTraceEnabled())
+    {
+        LOG(eTrace, "[rdkperf-proxy] forwarding: RDKPerf_CloseProcess(pid=%d)\n", (int)pID);
+    }
+    g_closeProcessFn(pID);
 }
 
 RDKPerfHandle rdkperf_proxy_Start(const char* szName)
 {
     initResolvedFunctions();
-    if (isTraceEnabled())
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
-        fprintf(stderr, "[rdkperf-proxy] call: RDKPerfStart(name=%s)\n", szName ? szName : "<null>");
-    }
-    if (g_startFn != nullptr)
-    {
-        RDKPerfHandle handle = g_startFn(szName);
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] forwarding: RDKPerfStart(name=%s) => handle=%p\n", szName ? szName : "<null>", handle);
+            LOG(eTrace, "[rdkperf-proxy] no-op: RDKPerfStart(name=%s) because real library is unavailable\n", szName ? szName : "<null>");
         }
-        return handle;
+        return nullptr;
     }
 
     if (isTraceEnabled())
     {
-        fprintf(stderr, "[rdkperf-proxy] no-op: RDKPerfStart(name=%s) because real symbol is unavailable\n", szName ? szName : "<null>");
+        LOG(eTrace, "[rdkperf-proxy] call: RDKPerfStart(name=%s)\n", szName ? szName : "<null>");
     }
-    return nullptr;
+    RDKPerfHandle handle = g_startFn(szName);
+    if (isTraceEnabled())
+    {
+        LOG(eTrace, "[rdkperf-proxy] forwarding: RDKPerfStart(name=%s) => handle=%p\n", szName ? szName : "<null>", handle);
+    }
+    return handle;
 }
 
 void rdkperf_proxy_Stop(RDKPerfHandle hPerf)
 {
     initResolvedFunctions();
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] call: RDKPerfStop(handle=%p)\n", hPerf);
-    }
-    if (g_stopFn != nullptr)
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] forwarding: RDKPerfStop(handle=%p)\n", hPerf);
+            LOG(eTrace, "[rdkperf-proxy] no-op: RDKPerfStop(handle=%p) because real library is unavailable\n", hPerf);
         }
-        g_stopFn(hPerf);
+        return;
     }
-    else if (isTraceEnabled())
+
+    if (isTraceEnabled())
     {
-        fprintf(stderr, "[rdkperf-proxy] no-op: RDKPerfStop(handle=%p) because real symbol is unavailable\n", hPerf);
+        LOG(eTrace, "[rdkperf-proxy] call: RDKPerfStop(handle=%p)\n", hPerf);
     }
+    if (isTraceEnabled())
+    {
+        LOG(eTrace, "[rdkperf-proxy] forwarding: RDKPerfStop(handle=%p)\n", hPerf);
+    }
+    g_stopFn(hPerf);
 }
 
 void rdkperf_proxy_SetThreshold(RDKPerfHandle hPerf, uint32_t nThresholdInUS)
 {
     initResolvedFunctions();
-    if (isTraceEnabled())
-    {
-        fprintf(stderr, "[rdkperf-proxy] call: RDKPerfSetThreshold(handle=%p, threshold=%u us)\n", hPerf, nThresholdInUS);
-    }
-    if (g_setThresholdFn != nullptr)
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
         if (isTraceEnabled())
         {
-            fprintf(stderr, "[rdkperf-proxy] forwarding: RDKPerfSetThreshold(handle=%p, threshold=%u us)\n", hPerf, nThresholdInUS);
+            LOG(eTrace, "[rdkperf-proxy] no-op: RDKPerfSetThreshold(handle=%p, threshold=%u us) because real library is unavailable\n", hPerf, nThresholdInUS);
         }
-        g_setThresholdFn(hPerf, nThresholdInUS);
+        return;
     }
-    else if (isTraceEnabled())
+
+    if (isTraceEnabled())
     {
-        fprintf(stderr, "[rdkperf-proxy] no-op: RDKPerfSetThreshold(handle=%p, threshold=%u us) because real symbol is unavailable\n", hPerf, nThresholdInUS);
+        LOG(eTrace, "[rdkperf-proxy] call: RDKPerfSetThreshold(handle=%p, threshold=%u us)\n", hPerf, nThresholdInUS);
     }
+    if (isTraceEnabled())
+    {
+        LOG(eTrace, "[rdkperf-proxy] forwarding: RDKPerfSetThreshold(handle=%p, threshold=%u us)\n", hPerf, nThresholdInUS);
+    }
+    g_setThresholdFn(hPerf, nThresholdInUS);
 }
 
 uint64_t rdkperf_proxy_timestamp_us(void)
 {
     initResolvedFunctions();
-    if (g_timestampUsFn != nullptr)
+    if (!g_proxyEnabled.load(std::memory_order_acquire))
     {
-        return g_timestampUsFn();
+        struct timeval now;
+        if (gettimeofday(&now, NULL) != 0)
+        {
+            return 0;
+        }
+
+        return (uint64_t)now.tv_sec * UINT64_C(1000000) + (uint64_t)now.tv_usec;
     }
 
-    struct timeval now;
-    if (gettimeofday(&now, NULL) != 0)
-    {
-        return 0;
-    }
-
-    return (uint64_t)now.tv_sec * UINT64_C(1000000) + (uint64_t)now.tv_usec;
+    return g_timestampUsFn();
 }
 
 } // extern "C"
+
