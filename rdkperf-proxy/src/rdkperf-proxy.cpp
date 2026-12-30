@@ -70,6 +70,8 @@ void initializeRealLibrary()
         g_proxyEnabled.store(false, std::memory_order_release);
         return;
     }
+    proxyLog(eError, __FUNCTION__, __LINE__, "[rdkperf-proxy] dlopen success \n");
+    fprintf(stderr, "[rdkperf-proxy] dlopen success !! \n");
 
     auto resolve = [&](const char* symbolName) -> void* {
         dlerror();
